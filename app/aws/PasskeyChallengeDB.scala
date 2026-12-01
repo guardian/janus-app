@@ -10,7 +10,7 @@ import software.amazon.awssdk.services.dynamodb.DynamoDbClient
 import software.amazon.awssdk.services.dynamodb.model.*
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.time.Instant
+import java.time.{Clock, Instant}
 import scala.jdk.CollectionConverters.*
 import scala.util.{Failure, Try}
 
@@ -22,7 +22,8 @@ object PasskeyChallengeDB {
       user: UserIdentity,
       flow: PasskeyFlow,
       challenge: Challenge,
-      // TTL can take up to 48 hours to take effect so this will be a fallback rather than something to rely on
+      /* DynamoDB TTL can take up to 48 hours to take effect so will be a fallback
+       * but this is the expiry threshold we need to enforce */
       expiresAt: Instant = Instant.now().plusSeconds(60)
   )
 
@@ -73,14 +74,32 @@ object PasskeyChallengeDB {
 
   def extractChallenge(
       response: GetItemResponse,
-      user: UserIdentity
+      user: UserIdentity,
+      clock: Clock = Clock.systemUTC()
   ): Try[Challenge] = {
     if (response.hasItem) {
-      Try {
-        val item = response.item()
-        val challenge =
-          Base64UrlUtil.decode(item.get("challenge").s().getBytes(UTF_8))
-        new DefaultChallenge(challenge)
+      val item = response.item()
+      val expiresAt = Option(item.get("expiresAt"))
+        .flatMap(value => Option(value.n()))
+        .flatMap(_.toLongOption)
+
+      expiresAt match {
+        case Some(deadline) if deadline > clock.instant().getEpochSecond =>
+          Try {
+            val challenge =
+              Base64UrlUtil.decode(item.get("challenge").s().getBytes(UTF_8))
+            new DefaultChallenge(challenge)
+          }
+        case Some(_) =>
+          Failure(JanusException.expiredPasskeyChallenge(user))
+        case None =>
+          Failure(
+            JanusException.failedToLoadDbItem(
+              user,
+              tableName,
+              new IllegalArgumentException("Missing or invalid expiresAt")
+            )
+          )
       }
     } else
       Failure(JanusException.missingItemInDb(user, tableName))
