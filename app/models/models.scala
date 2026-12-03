@@ -203,6 +203,14 @@ object JanusException {
       causedBy = None
     )
 
+  def expiredPasskeyChallenge(user: UserIdentity): JanusException =
+    JanusException(
+      userMessage = "Passkey challenge expired. Please try again.",
+      engineerMessage = s"Passkey challenge expired for user ${user.username}",
+      httpCode = BAD_REQUEST,
+      causedBy = None
+    )
+
   def authenticationFailure(
       user: UserIdentity,
       cause: Throwable
