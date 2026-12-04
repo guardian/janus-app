@@ -111,9 +111,13 @@ class PasskeyAuthFilter(
       authData,
       credential
     )
-    _ <- PasskeyChallengeDB.delete(request.user, Authentication)
-    _ <- PasskeyDB.updateCounter(request.user, verifiedAuthData)
-    _ <- PasskeyDB.updateLastUsedTime(request.user, verifiedAuthData)
+    _ <- PasskeyDB.completeAuthentication(
+      request.user,
+      verifiedAuthData.getCredentialId,
+      verifiedAuthData.getAuthenticatorData.getSignCount,
+      challengeResponse,
+      credentialResponse
+    )
     _ = logger.info(s"Verified passkey for user ${request.user.username}")
   } yield ()
 

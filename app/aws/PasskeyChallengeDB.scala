@@ -18,6 +18,12 @@ object PasskeyChallengeDB {
 
   private[aws] val tableName = "PasskeyChallenges"
 
+  private def key(user: UserIdentity, flow: PasskeyFlow) =
+    Map(
+      "username" -> AttributeValue.fromS(user.username),
+      "flow" -> AttributeValue.fromS(flow.toString)
+    )
+
   case class UserChallenge(
       user: UserIdentity,
       flow: PasskeyFlow,
@@ -62,14 +68,37 @@ object PasskeyChallengeDB {
       flow: PasskeyFlow
   )(using dynamoDB: DynamoDbClient): Try[GetItemResponse] = {
     Try {
-      val key = Map(
-        "username" -> AttributeValue.fromS(user.username),
-        "flow" -> AttributeValue.fromS(flow.toString)
-      )
       val request =
-        GetItemRequest.builder().tableName(tableName).key(key.asJava).build()
+        GetItemRequest
+          .builder()
+          .tableName(tableName)
+          .key(key(user, flow).asJava)
+          .build()
       dynamoDB.getItem(request)
     }.adaptError(err => JanusException.failedToLoadDbItem(user, tableName, err))
+  }
+
+  private[aws] def deleteAuthenticationChallenge(
+      user: UserIdentity,
+      verifiedChallenge: GetItemResponse,
+      now: Instant
+  ): Delete = {
+    val item = verifiedChallenge.item()
+    Delete
+      .builder()
+      .tableName(tableName)
+      .key(key(user, PasskeyFlow.Authentication).asJava)
+      .conditionExpression(
+        "challenge = :challenge AND expiresAt = :expiry AND expiresAt > :now"
+      )
+      .expressionAttributeValues(
+        Map(
+          ":challenge" -> item.get("challenge"),
+          ":expiry" -> item.get("expiresAt"),
+          ":now" -> AttributeValue.fromN(now.getEpochSecond.toString)
+        ).asJava
+      )
+      .build()
   }
 
   def extractChallenge(
@@ -110,12 +139,12 @@ object PasskeyChallengeDB {
       flow: PasskeyFlow
   )(using dynamoDB: DynamoDbClient): Try[Unit] =
     Try {
-      val key = Map(
-        "username" -> AttributeValue.fromS(user.username),
-        "flow" -> AttributeValue.fromS(flow.toString)
-      )
       val request =
-        DeleteItemRequest.builder().tableName(tableName).key(key.asJava).build()
+        DeleteItemRequest
+          .builder()
+          .tableName(tableName)
+          .key(key(user, flow).asJava)
+          .build()
       dynamoDB.deleteItem(request)
       ()
     }.adaptError(err =>

@@ -6,7 +6,6 @@ import com.gu.googleauth.UserIdentity
 import com.webauthn4j.converter.AttestedCredentialDataConverter
 import com.webauthn4j.converter.util.ObjectConverter
 import com.webauthn4j.credential.{CredentialRecord, CredentialRecordImpl}
-import com.webauthn4j.data.AuthenticationData
 import com.webauthn4j.data.attestation.authenticator.AAGUID
 import com.webauthn4j.data.attestation.statement.NoneAttestationStatement
 import com.webauthn4j.data.extension.authenticator.{
@@ -25,6 +24,14 @@ import scala.util.{Failure, Success, Try}
 object PasskeyDB {
 
   private[aws] val tableName = "Passkeys"
+
+  private def key(user: UserIdentity, credentialId: Array[Byte]) =
+    Map(
+      "username" -> AttributeValue.fromS(user.username),
+      "credentialId" -> AttributeValue.fromS(
+        Base64UrlUtil.encodeToString(credentialId)
+      )
+    ).asJava
 
   private val objConverter = new ObjectConverter()
 
@@ -100,14 +107,12 @@ object PasskeyDB {
       credentialId: Array[Byte]
   )(using dynamoDB: DynamoDbClient): Try[GetItemResponse] = {
     Try {
-      val key = Map(
-        "username" -> AttributeValue.fromS(user.username),
-        "credentialId" -> AttributeValue.fromS(
-          Base64UrlUtil.encodeToString(credentialId)
-        )
-      )
       val request =
-        GetItemRequest.builder().tableName(tableName).key(key.asJava).build()
+        GetItemRequest
+          .builder()
+          .tableName(tableName)
+          .key(key(user, credentialId))
+          .build()
       dynamoDB.getItem(request)
     }.adaptError(err => JanusException.failedToLoadDbItem(user, tableName, err))
   }
@@ -206,62 +211,68 @@ object PasskeyDB {
         .sortBy(_.registrationTime)
     } else Nil
 
-  /** The device hosting the passkey keeps a count of how many times the passkey
-    * has been requested. As part of the verification process, this count is
-    * compared with the request count stored in the DB.
-    *
-    * See https://www.w3.org/TR/webauthn-1/#sign-counter
+  /** Commits authentication only if the challenge and credential snapshots used
+    * for verification are still current.
     */
-  def updateCounter(user: UserIdentity, authData: AuthenticationData)(using
-      dynamoDB: DynamoDbClient
-  ): Try[Unit] =
-    updateAttribute(
-      user,
-      authData,
-      "authCounter",
-      AttributeValue.fromN(
-        String.valueOf(authData.getAuthenticatorData.getSignCount)
-      )
-    )
-
-  def updateLastUsedTime(
+  def completeAuthentication(
       user: UserIdentity,
-      authData: AuthenticationData,
-      lastUsedTime: Instant = Instant.now()
-  )(using dynamoDB: DynamoDbClient): Try[Unit] =
-    updateAttribute(
+      credentialId: Array[Byte],
+      signCount: Long,
+      verifiedChallenge: GetItemResponse,
+      verifiedCredential: GetItemResponse,
+      now: Instant = Instant.now()
+  )(using dynamoDB: DynamoDbClient): Try[Unit] = Try {
+    val delete = PasskeyChallengeDB.deleteAuthenticationChallenge(
       user,
-      authData,
-      "lastUsedTime",
-      AttributeValue.fromS(lastUsedTime.toString)
+      verifiedChallenge,
+      now
     )
-
-  private def updateAttribute(
-      user: UserIdentity,
-      authData: AuthenticationData,
-      attribName: String,
-      attribValue: AttributeValue
-  )(using
-      dynamoDB: DynamoDbClient
-  ): Try[Unit] = Try {
-    val key = Map(
-      "username" -> AttributeValue.fromS(user.username),
-      "credentialId" -> AttributeValue.fromS(
-        Base64UrlUtil.encodeToString(authData.getCredentialId)
-      )
-    )
-    val update = Map(s":${attribName}Value" -> attribValue)
-    val request = UpdateItemRequest.builder
+    val item = verifiedCredential.item()
+    /*  The device hosting the passkey keeps a count of how many times the passkey
+     * has been requested. As part of the verification process, this count is
+     * compared with the request count stored in the DB.
+     *
+     * See https://www.w3.org/TR/webauthn-1/#sign-counter
+     */
+    val update = Update
+      .builder()
       .tableName(tableName)
-      .key(key.asJava)
-      .updateExpression(s"SET $attribName = :${attribName}Value")
-      .expressionAttributeValues(update.asJava)
+      .key(key(user, credentialId))
+      .conditionExpression(
+        "authCounter = :previousCounter AND registrationTime = :registrationTime AND credential = :credential"
+      )
+      .updateExpression(
+        "SET authCounter = :counter, lastUsedTime = :lastUsedTime"
+      )
+      .expressionAttributeValues(
+        Map(
+          ":previousCounter" -> item.get("authCounter"),
+          ":registrationTime" -> item.get("registrationTime"),
+          ":credential" -> item.get("credential"),
+          ":counter" -> AttributeValue.fromN(signCount.toString),
+          ":lastUsedTime" -> AttributeValue.fromS(now.toString)
+        ).asJava
+      )
       .build()
-    dynamoDB.updateItem(request)
+    val request = TransactWriteItemsRequest
+      .builder()
+      .transactItems(
+        TransactWriteItem.builder().delete(delete).build(),
+        TransactWriteItem.builder().update(update).build()
+      )
+      .build()
+    dynamoDB.transactWriteItems(request)
     ()
-  }.adaptError(err =>
-    JanusException.failedToUpdateDbItem(user, tableName, attribName, err)
-  )
+  }.adaptError {
+    case err: TransactionCanceledException
+        if err
+          .cancellationReasons()
+          .asScala
+          .exists(
+            _.code() == "ConditionalCheckFailed"
+          ) =>
+      JanusException.authenticationFailure(user, err)
+  }
 
   def deleteById(
       user: UserIdentity,

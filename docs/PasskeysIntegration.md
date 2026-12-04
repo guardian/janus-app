@@ -120,6 +120,10 @@ Each item is a transient challenge keyed by user ID.
 The TTL attribute gives the expiry time for the challenge.
 Once used, the challenges are removed from the table.
 
+Authentication only succeeds after a DynamoDB transaction consumes the verified,
+unexpired challenge and updates the passkey's signature counter and last-used
+time.
+
 ## Variations in browser implementations
 The browsers that have been tested all have slightly different behaviours with passkeys.
 
